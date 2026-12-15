@@ -110,6 +110,9 @@ docker compose up -d
 | `/disallow_channel` | Administrator | Any channel | Removes the current channel from allowed channels. |
 | `/set_config` | Administrator | Allowed channels | Opens the config wizard to create a channel config (errors if already configured). |
 | `/edit_config` | Administrator | Allowed channels | Opens the config wizard pre-filled from saved config (errors if unconfigured). |
+| `/remove_config` | Administrator | Allowed channels | Removes the saved configuration for the current channel. |
+| `/list_configs` | Administrator | Allowed channels | Lists all channel configurations in the current guild (paginated). |
+| `/logs` | Administrator | Allowed channels | Sends the `bot` or `aria2` log file (up to 1 MB). |
 | `/upload` | Administrator | Allowed channels | Downloads, muxes, and uploads an episode using the channel's saved config. |
 
 ### `/upload` Options

@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from requests.exceptions import SSLError
 
 from utils.core import get_nyaa_torrent_link
-from utils.file_utils import extract_archive
+from utils.file_utils import extract_archive, read_log_file
 from utils.upload import (
     UploadProgress,
     _BuzzheavierHTTPAdapter,
@@ -136,6 +136,16 @@ class TestUploadUtils(unittest.TestCase):
             self.assertFalse(res.success)
             self.assertEqual(mock_put.call_count, 3)
             self.assertIn("BUZZHEAVIER_TOKEN is empty", res.error_message or "")
+
+    def test_read_log_file_full_and_truncated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.log"
+            self.assertIsNone(read_log_file(missing))
+
+            log_path = Path(tmp) / "bot.log"
+            log_path.write_text("0123456789ABCDEF", encoding="utf-8")
+            self.assertEqual(read_log_file(log_path), "0123456789ABCDEF")
+            self.assertEqual(read_log_file(log_path, max_bytes=6), "ABCDEF")
 
 
 if __name__ == "__main__":

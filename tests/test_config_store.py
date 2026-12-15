@@ -7,7 +7,9 @@ from pathlib import Path
 
 from utils.file_utils import (
     get_channel_config,
+    get_guild_configs,
     load_all_configs,
+    remove_channel_config,
     save_channel_config,
     validate_channel_config,
 )
@@ -117,6 +119,58 @@ class TestConfigStore(unittest.TestCase):
             {"group": "CD", "anime_name": "Test", "resolution": "1080p", "add_source": True, "source": ""}
         )
         self.assertFalse(ok)
+
+    def test_remove_channel_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "data" / "config.json"
+
+            self.assertFalse(remove_channel_config("guildA", "111", file_path=cfg_path))
+
+            save_channel_config(
+                "guildA",
+                ChannelConfig(channel_id="111", group="CD", anime_name="A", resolution="1080p"),
+                file_path=cfg_path,
+            )
+            save_channel_config(
+                "guildA",
+                ChannelConfig(channel_id="222", group="CD", anime_name="B", resolution="720p"),
+                file_path=cfg_path,
+            )
+
+            self.assertFalse(remove_channel_config("guildA", "999", file_path=cfg_path))
+            self.assertTrue(remove_channel_config("guildA", "111", file_path=cfg_path))
+            self.assertIsNone(get_channel_config("guildA", "111", file_path=cfg_path))
+            self.assertIsNotNone(get_channel_config("guildA", "222", file_path=cfg_path))
+
+            # Removing last channel cleans up the guild entry
+            self.assertTrue(remove_channel_config("guildA", "222", file_path=cfg_path))
+            self.assertEqual(load_all_configs(file_path=cfg_path), [])
+
+    def test_get_guild_configs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "data" / "config.json"
+
+            self.assertEqual(get_guild_configs("guildA", file_path=cfg_path), [])
+
+            save_channel_config(
+                "guildA",
+                ChannelConfig(channel_id="111", group="CD", anime_name="A", resolution="1080p"),
+                file_path=cfg_path,
+            )
+            save_channel_config(
+                "guildA",
+                ChannelConfig(channel_id="222", group="CD", anime_name="B", resolution="720p"),
+                file_path=cfg_path,
+            )
+            save_channel_config(
+                "guildB",
+                ChannelConfig(channel_id="333", group="Sub", anime_name="C", resolution="1080p"),
+                file_path=cfg_path,
+            )
+
+            guild_a_cfgs = get_guild_configs("guildA", file_path=cfg_path)
+            self.assertEqual([c.channel_id for c in guild_a_cfgs], ["111", "222"])
+            self.assertEqual(get_guild_configs("missing", file_path=cfg_path), [])
 
 
 if __name__ == "__main__":

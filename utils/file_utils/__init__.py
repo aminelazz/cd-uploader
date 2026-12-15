@@ -132,6 +132,18 @@ def load_all_configs(file_path: Path = Path(CONFIG_FILE)) -> list[GuildConfigEnt
         return []
 
 
+def get_guild_configs(
+    guild_id: str,
+    file_path: Path = Path(CONFIG_FILE),
+) -> list[ChannelConfig]:
+    """Retrieves all channel configurations for a specific guild."""
+    entries = load_all_configs(file_path)
+    guild_entry = next((g for g in entries if g.guild_id == str(guild_id)), None)
+    if guild_entry is None:
+        return []
+    return list(guild_entry.settings)
+
+
 def get_channel_config(
     guild_id: str,
     channel_id: str,
@@ -175,6 +187,40 @@ def save_channel_config(
     file_path.parent.mkdir(parents=True, exist_ok=True)
     with open(file_path, "w", encoding="utf-8") as f:
         json.dump([entry.to_dict() for entry in entries], f, ensure_ascii=False, indent=4)
+
+
+def remove_channel_config(
+    guild_id: str,
+    channel_id: str,
+    file_path: Path = Path(CONFIG_FILE),
+) -> bool:
+    """Removes a channel configuration from config.json.
+
+    Returns:
+        True if a configuration was found and removed, False otherwise.
+    """
+    entries = load_all_configs(file_path)
+    guild_id = str(guild_id)
+    channel_id = str(channel_id)
+
+    guild_entry = next((g for g in entries if g.guild_id == guild_id), None)
+    if guild_entry is None:
+        return False
+
+    remaining = [c for c in guild_entry.settings if c.channel_id != channel_id]
+    if len(remaining) == len(guild_entry.settings):
+        return False
+
+    guild_idx = entries.index(guild_entry)
+    if remaining:
+        entries[guild_idx] = GuildConfigEntry(guild_id=guild_id, settings=remaining)
+    else:
+        entries.pop(guild_idx)
+
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(file_path, "w", encoding="utf-8") as f:
+        json.dump([entry.to_dict() for entry in entries], f, ensure_ascii=False, indent=4)
+    return True
 
 
 def validate_channel_config(data: dict[str, Any]) -> tuple[bool, list[str], dict[str, Any]]:
@@ -320,3 +366,22 @@ def extract_archive(
     elif allowed_exts and not lower_name.endswith(allowed_exts):
         logger.warning("Unsupported file type removed: %s", filepath.name)
         filepath.unlink(missing_ok=True)
+#endregion ---- Archive Extraction ----
+
+
+#region ---- Logs ----
+def read_log_file(log_file_path: Path, max_bytes: int | None = None) -> str | None:
+    """Reads a log file, optionally returning only the trailing max_bytes."""
+    if not log_file_path.exists():
+        return None
+
+    if max_bytes is not None:
+        with open(log_file_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            file_size = f.tell()
+            f.seek(max(0, file_size - max_bytes))
+            return f.read().decode("utf-8", errors="replace")
+
+    with open(log_file_path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read()
+#endregion ---- Logs ----
