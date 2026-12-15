@@ -2,24 +2,28 @@
 
 import asyncio
 import configparser
-import io
+import os
+import socket
+import ssl
 import time
 from pathlib import Path
-from typing import BinaryIO, cast
+from typing import BinaryIO
 from urllib.parse import quote
 
 import requests
 from interactions import Message
+from requests.adapters import HTTPAdapter
 from requests.exceptions import (
     ConnectionError as ReqConnectionError,
     HTTPError,
     InvalidURL,
     MissingSchema,
     RequestException,
+    SSLError,
     Timeout,
 )
 from tqdm.auto import tqdm
-from tqdm.utils import CallbackIOWrapper
+from urllib3.connection import HTTPConnection
 
 from config import BUZZHEAVIER_TOKEN, BUZZHEAVIER_URL, RCLONE_CONF_PATH, RCLONE_REMOTE
 from utils.logger import get_logger
@@ -28,17 +32,30 @@ from ._types import BuzzheavierUploadResult, BuzzheavierUploadResultDict, Upload
 logger = get_logger("upload")
 
 
+class _BuzzheavierHTTPAdapter(HTTPAdapter):
+    """HTTPAdapter with OpenSSL 3 EOF tolerance and TCP keepalive for large uploads."""
+
+    def init_poolmanager(self, *args, **kwargs):
+        ctx = ssl.create_default_context()
+        ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+        kwargs["ssl_context"] = ctx
+        kwargs["socket_options"] = list(HTTPConnection.default_socket_options) + [
+            (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+        ]
+        return super().init_poolmanager(*args, **kwargs)
+
+
 class UploadProgress:
-    """Tracks streaming upload progress with an in-memory tqdm instance."""
+    """Tracks streaming upload progress with a discarded-output tqdm instance."""
 
     def __init__(self, file_path: Path, total_size: int) -> None:
         self.file_path = file_path
         self.file_name = file_path.name
         self.total_size = total_size
-        self._null_buffer = io.StringIO()
+        self._devnull = open(os.devnull, "w", encoding="utf-8")
         self.progress_bar = tqdm(
             total=total_size,
-            file=self._null_buffer,
+            file=self._devnull,
             unit="B",
             unit_scale=True,
             unit_divisor=1024,
@@ -89,7 +106,25 @@ class UploadProgress:
 
     def close(self) -> None:
         self.progress_bar.close()
-        self._null_buffer.close()
+        self._devnull.close()
+
+
+class _ProgressFile:
+    """File-like stream wrapper that reports exact length and tracks read bytes."""
+
+    def __init__(self, file_obj: BinaryIO, total_size: int, progress: UploadProgress) -> None:
+        self._f = file_obj
+        self._total_size = total_size
+        self._progress = progress
+
+    def read(self, size: int = -1) -> bytes:
+        data = self._f.read(size)
+        if data:
+            self._progress.update(len(data))
+        return data
+
+    def __len__(self) -> int:
+        return self._total_size
 
 
 def _perform_buzzheavier_put(
@@ -99,16 +134,19 @@ def _perform_buzzheavier_put(
     progress: UploadProgress,
 ) -> requests.Response:
     """Executes the synchronous Buzzheavier PUT request in a worker thread."""
-    with open(path, "rb") as f:
-        wrapped_file = cast(BinaryIO, CallbackIOWrapper(progress.update, f, "read"))
-        response = requests.put(
-            upload_url,
-            headers=headers,
-            data=wrapped_file,
-            timeout=(15, 600),
-        )
-        response.raise_for_status()
-        return response
+    file_size = path.stat().st_size
+    with requests.Session() as session:
+        session.mount("https://", _BuzzheavierHTTPAdapter())
+        with open(path, "rb") as f:
+            wrapped_file = _ProgressFile(f, file_size, progress)
+            response = session.put(
+                upload_url,
+                headers=headers,
+                data=wrapped_file,
+                timeout=(30, 600),
+            )
+            response.raise_for_status()
+            return response
 
 
 async def _poll_progress_message(
@@ -152,49 +190,105 @@ async def upload_to_buzzheavier(
     encoded_filename = quote(file_path.name)
     upload_url = f"{base_url.rstrip('/')}/{cleaned_folder}/{encoded_filename}"
 
-    headers: dict[str, str] = {"Content-Length": str(file_size)}
+    headers: dict[str, str] = {
+        "Connection": "close",
+        "User-Agent": "cd-uploader/1.0",
+    }
     if token.strip():
         headers["Authorization"] = f"Bearer {token.strip()}"
 
-    progress = UploadProgress(file_path, file_size)
-    stop_event = asyncio.Event()
-    poll_task = asyncio.create_task(_poll_progress_message(message, progress, stop_event))
+    token_hint = (
+        ""
+        if token.strip()
+        else " (Note: BUZZHEAVIER_TOKEN is empty; folder uploads require your Buzzheavier account token.)"
+    )
+    max_attempts = 3
 
-    try:
-        response = await asyncio.to_thread(
-            _perform_buzzheavier_put,
-            file_path,
-            upload_url,
-            headers,
-            progress,
-        )
-        raw_json: BuzzheavierUploadResultDict = response.json()
-        parsed = BuzzheavierUploadResult.from_dict(raw_json)
-        if not parsed.success or not parsed.download_url:
-            err = parsed.error or response.text[:200] or "Unknown Buzzheavier error"
-            return UploadResult(success=False, error_message=f"Buzzheavier failed: {err}")
+    for attempt in range(1, max_attempts + 1):
+        progress = UploadProgress(file_path, file_size)
+        stop_event = asyncio.Event()
+        poll_task = asyncio.create_task(_poll_progress_message(message, progress, stop_event))
+        retry_delay: int | None = None
+        retry_reason = ""
 
-        logger.info("Uploaded %s to Buzzheavier: %s", file_path.name, parsed.download_url)
-        return UploadResult(success=True, file_url=parsed.download_url)
-    except (InvalidURL, MissingSchema) as exc:
-        return UploadResult(success=False, error_message=f"Invalid Buzzheavier URL: {exc}")
-    except Timeout as exc:
-        return UploadResult(success=False, error_message=f"Buzzheavier upload timed out: {exc}")
-    except ReqConnectionError as exc:
-        return UploadResult(success=False, error_message=f"Buzzheavier connection failed: {exc}")
-    except HTTPError as exc:
-        code = exc.response.status_code if exc.response is not None else "Unknown"
-        body = exc.response.text[:200] if exc.response is not None else ""
-        return UploadResult(success=False, error_message=f"Buzzheavier HTTP {code}: {body}")
-    except RequestException as exc:
-        return UploadResult(success=False, error_message=f"Buzzheavier request error: {exc}")
-    except Exception as exc:
-        logger.exception("Unexpected error uploading to Buzzheavier: %s", exc)
-        return UploadResult(success=False, error_message=f"Buzzheavier error: {exc}")
-    finally:
-        stop_event.set()
-        await poll_task
-        progress.close()
+        try:
+            response = await asyncio.to_thread(
+                _perform_buzzheavier_put,
+                file_path,
+                upload_url,
+                headers,
+                progress,
+            )
+            raw_json: BuzzheavierUploadResultDict = response.json()
+            parsed = BuzzheavierUploadResult.from_dict(raw_json)
+            if not parsed.success or not parsed.download_url:
+                err = parsed.error or response.text[:200] or "Unknown Buzzheavier error"
+                return UploadResult(success=False, error_message=f"Buzzheavier failed: {err}")
+
+            logger.info("Uploaded %s to Buzzheavier: %s", file_path.name, parsed.download_url)
+            return UploadResult(success=True, file_url=parsed.download_url)
+        except (InvalidURL, MissingSchema) as exc:
+            return UploadResult(success=False, error_message=f"Invalid Buzzheavier URL: {exc}")
+        except (SSLError, ReqConnectionError, Timeout) as exc:
+            pct = progress.percentage
+            if attempt < max_attempts:
+                retry_delay = 3 * attempt
+                retry_reason = f"{type(exc).__name__} at {pct:.1f}%"
+                logger.warning(
+                    "Buzzheavier upload attempt %d/%d failed (%s); retrying in %ds: %s",
+                    attempt,
+                    max_attempts,
+                    retry_reason,
+                    retry_delay,
+                    exc,
+                )
+            else:
+                label = "timed out" if isinstance(exc, Timeout) else "connection failed"
+                return UploadResult(
+                    success=False,
+                    error_message=f"Buzzheavier {label} at {pct:.1f}%: {exc}{token_hint}",
+                )
+        except HTTPError as exc:
+            code = exc.response.status_code if exc.response is not None else 0
+            body = exc.response.text[:200] if exc.response is not None else ""
+            if code >= 500 and attempt < max_attempts:
+                retry_delay = 3 * attempt
+                retry_reason = f"HTTP {code}"
+                logger.warning(
+                    "Buzzheavier upload attempt %d/%d got HTTP %d; retrying in %ds",
+                    attempt,
+                    max_attempts,
+                    code,
+                    retry_delay,
+                )
+            else:
+                return UploadResult(
+                    success=False,
+                    error_message=f"Buzzheavier HTTP {code or 'Unknown'}: {body}",
+                )
+        except RequestException as exc:
+            return UploadResult(success=False, error_message=f"Buzzheavier request error: {exc}")
+        except Exception as exc:
+            logger.exception("Unexpected error uploading to Buzzheavier: %s", exc)
+            return UploadResult(success=False, error_message=f"Buzzheavier error: {exc}")
+        finally:
+            stop_event.set()
+            await poll_task
+            progress.close()
+
+        if retry_delay is not None:
+            try:
+                await message.edit(
+                    content=(
+                        f"⚠️ Buzzheavier upload interrupted ({retry_reason}). "
+                        f"Retrying ({attempt + 1}/{max_attempts}) in {retry_delay}s..."
+                    )
+                )
+            except Exception:
+                pass
+            await asyncio.sleep(retry_delay)
+
+    return UploadResult(success=False, error_message="Buzzheavier upload failed after retries.")
 
 
 def resolve_rclone_remote(conf_path: Path, env_remote: str = RCLONE_REMOTE) -> str:
