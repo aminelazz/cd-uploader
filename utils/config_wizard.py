@@ -262,7 +262,7 @@ async def run_config_wizard(
     else:
         draft = {
             "channel_id": str(ctx.channel_id),
-            "group": "",
+            "group": "Celestial Dragons",
             "anime_name": "",
             "source": "",
             "add_source": False,
